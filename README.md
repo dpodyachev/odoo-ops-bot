@@ -18,6 +18,7 @@ PostgreSQL on the same host or on a separate one (with a streaming replica).
 | `/jobs` | cron (last/next run, ▶ running now via `FOR UPDATE SKIP LOCKED`, ⚠ overdue) and queue_job (running, queue, done, failed) |
 | `/users [all]` | who was in Odoo in the last 24 h, who is online, who changed which documents |
 | `/analyze` | all of the above + tracebacks → `claude -p` **without tools** → verdict, causes, next steps; compares with the previous analysis |
+| `/security` | known vulnerabilities, read-only: OS and Python packages on the host, in systemd services/venvs and in every docker container → [OSV.dev](https://osv.dev), [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (exploited in the wild), [EPSS](https://www.first.org/epss/); EOL OS/Python; Odoo config hygiene (master password hashed?, `list_db`) without printing values; external check (open ports, Odoo bypassing nginx, database manager, TLS); what is new since the last check. Code in `vulnscan/` |
 | `/backup` | prod → stage: new DB `<prefix>DD.MM.YY`, filestore, neutralization, switch stage, update modules, check. Or (mode `systemd`) start the server's own backup unit |
 | `/pull` | `git pull` in all repositories from `addons_path`; shows new commits and affected modules; remembers the previous commits |
 | `/update` | `click-odoo-update` — only modules whose code changed; Odoo keeps running; restart button at the end |

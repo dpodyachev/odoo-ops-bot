@@ -100,6 +100,7 @@ TARGET_DEFAULTS = {
     "jump": "",                                      # jump-хост: сначала ssh сюда, оттуда — ssh <ssh> (ключ/алиас на jump)
     "odoo_docker": "",                               # Odoo в docker: имя контейнера (статус и лог — из docker)
     "nginx_docker": "",                              # nginx в docker: имя контейнера (access — stdout, ошибки — stderr)
+    "db_docker": "",                                 # PostgreSQL в docker на этом же хосте: имя контейнера (статус в /health)
     "db_ssh": "",                                    # PostgreSQL на другом хосте: куда ходить за /jobs (основная база)
     "db_ssh_ro": "",                                 # ... и за /users (можно реплику); пусто — db_ssh
     "err_lines": 10000,                              # сколько последних строк лога смотреть на ошибки
@@ -211,7 +212,7 @@ def subst(script, target):
     for k, token in (("conf", "__CONF__"), ("service", "__SERVICE__"), ("db", "__DBNAME__"), ("psql", "__PSQL__"),
                      ("nginx_access", "__NGINX_ACCESS__"), ("nginx_error", "__NGINX_ERROR__"),
                      ("odoo_ports", "__ODOO_PORTS__"), ("odoo_docker", "__ODOO_DOCKER__"),
-                     ("nginx_docker", "__NGINX_DOCKER__"), ("err_lines", "__ERR_LINES__"), ("db_ssh", "__DB_SSH__"),
+                     ("nginx_docker", "__NGINX_DOCKER__"), ("err_lines", "__ERR_LINES__"), ("db_ssh", "__DB_SSH__"), ("db_docker", "__DB_DOCKER__"),
                      ("update_cmd", "__UPDATE_CMD__"), ("git_exclude", "__GIT_EXCLUDE__"),
                      ("addons_map", "__ADDONS_MAP__")):
         script = script.replace(token, str(t[k]))
@@ -254,7 +255,13 @@ else
   echo "odoo_since=$(systemctl show __SERVICE__ -p ActiveEnterTimestamp --value)"
   echo "odoo_restarts=$(systemctl show __SERVICE__ -p NRestarts --value)"
 fi
-[ -z "__DB_SSH__" ] && echo "pg=$(systemctl is-active postgresql)"
+PD="__DB_DOCKER__"
+if [ -n "$PD" ]; then
+  S=$(sudo -n docker inspect -f '{{{{.State.Status}}}}' "$PD" 2>/dev/null || echo missing); [ "$S" = running ] && S=active
+  echo "pg=$S"
+elif [ -z "__DB_SSH__" ]; then
+  echo "pg=$(systemctl is-active postgresql)"
+fi
 # CPU за 1 секунду: занятость и iowait (помогает понять, откуда load)
 read -r _ u n sy i w q sq st _ < /proc/stat; sleep 1; read -r _ u2 n2 sy2 i2 w2 q2 sq2 st2 _ < /proc/stat
 T=$(( (u2+n2+sy2+i2+w2+q2+sq2+st2) - (u+n+sy+i+w+q+sq+st) )); [ "$T" -gt 0 ] || T=1
@@ -510,7 +517,8 @@ def fmt_health(target, d):
             lines.append(L("   репликация: ", "   реплікація: ") + d["pg_repl"])
     else:
         problems += ico != ok
-        lines.append(f"{ico} postgresql: {pg}")
+        pd = TARGETS[target]["db_docker"]
+        lines.append(f"{ico} postgresql{f' ({pd})' if pd else ''}: {pg}")
 
     ng, conf = d.get("nginx", "?"), d.get("nginx_conf", "?")
     ports = " ".join(f"{p}:{d.get(f'port_{p}', '?')}" for p in ("80", "443"))
@@ -1016,6 +1024,116 @@ def do_analyze(target):
         return [("b", L("🤖 Анализ ", "🤖 Аналіз ") + f"{label(target)}{prev_note} — {head}"), ("text", answer)]
 
 
+
+# ---------------------------------------------------------------- /security: известные уязвимости (OSV + CISA KEV + EPSS)
+
+VULNSCAN_DIR = os.path.join(BASE_DIR, "vulnscan")  # копия .claude/skills/vuln-scan (scan.py, collect.sh, pyinv.py, ext_scan.sh)
+_vs_mod = None
+
+
+def _vulnscan():
+    global _vs_mod
+    if _vs_mod is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vulnscan_scan", os.path.join(VULNSCAN_DIR, "scan.py"))
+        _vs_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_vs_mod)
+    return _vs_mod
+
+
+def _retarget(inv, prefix):
+    """Строки инвентаря с хоста БД: target host -> db:host, чтобы не смешивать с сервером Odoo."""
+    out = []
+    for line in inv.splitlines():
+        f = line.split("\t")
+        if len(f) > 2 and f[0] in ("T", "P"):
+            f[1] = prefix + f[1]
+        out.append("\t".join(f))
+    return "\n".join(out)
+
+
+def do_security(target):
+    """Только чтение на сервере: список пакетов ОС и Python (хост, systemd/venv, каждый docker-контейнер, хост БД),
+    сравнение у нас с OSV.dev, CISA KEV и EPSS; конфиг Odoo (без значений паролей); внешняя проверка портов и Odoo."""
+    vs = _vulnscan()
+    t = TARGETS[target]
+    script = vs.build_remote_script()
+    inv = ssh(target, script, timeout=900)
+    if t.get("db_ssh"):
+        try:
+            inv += "\n" + _retarget(ssh(target, script, timeout=900, host_field="db_ssh"), "db:")
+        except Exception as e:  # noqa: BLE001
+            inv += f"\nT\tdb:host\terror\t{e}"
+    res = vs.analyze(inv, label(target), state_key=f"{BOT_TITLE}:{target}", log=lambda m: None)
+    rows = [r for r in res["rows"] if not (r["eco"] == "PyPI" and (r["src"] == "apt" or r["shadowed"]))]
+    lines = []
+    # жизненный цикл и конфиг Odoo
+    for tg_name, info in res["targets"].items():
+        for w in vs.lifecycle(info):
+            lines.append(f"⚠ {tg_name}: {w}")
+    # KEV
+    kev = {}
+    for r in rows:
+        if r["kev"]:
+            kev.setdefault((r["target"], r["name"], r["version"]), set()).update(r["kev"])
+    if kev:
+        lines.append("")
+        lines.append(L("🔥 Эксплуатируются в мире (CISA KEV) — чинить первым:", "🔥 Експлуатуються у світі (CISA KEV) — виправляти першим:"))
+        for (tn, n, v), c in sorted(kev.items()):
+            rr = [r for r in rows if (r["target"], r["name"], r["version"]) == (tn, n, v) and r["kev"]]
+            lines.append(f"• {tn}: {n} {v} — {', '.join(sorted(c))} → {vs.need_version(rr, v)}")
+    # pip
+    pip = {}
+    for r in rows:
+        if r["eco"] == "PyPI" and vs.hi(r):
+            pip.setdefault((r["target"], r["name"], r["version"]), []).append(r)
+    if pip:
+        lines.append("")
+        lines.append(L("🐍 Python-библиотеки (pip) с high/critical:", "🐍 Python-бібліотеки (pip) з high/critical:"))
+        for tn in sorted({k[0] for k in pip}):
+            items = sorted(((k, v) for k, v in pip.items() if k[0] == tn), key=lambda kv: max(vs.prio(r) for r in kv[1]), reverse=True)
+            shown = [f"{n} {v}→{vs.need_version(rr, v)}" for (_, n, v), rr in items[:10]]
+            more = f" (+{len(items) - 10})" if len(items) > 10 else ""
+            lines.append(f"• {tn}: " + ", ".join(shown) + more)
+    # ОС
+    osfix = {}
+    for r in rows:
+        if r["eco"] != "PyPI" and vs.hi(r) and r["fixed"]:
+            osfix.setdefault(r["target"], set()).add(r["name"])
+    if osfix:
+        lines.append("")
+        lines.append(L("📦 Пакеты ОС: high/critical, для которых есть исправление (apt upgrade / новый образ):",
+                       "📦 Пакети ОС: high/critical, для яких є виправлення (apt upgrade / новий образ):"))
+        for tn, names in sorted(osfix.items()):
+            lines.append(f"• {tn}: {len(names)} — " + ", ".join(sorted(names)[:12]) + (" …" if len(names) > 12 else ""))
+    if res["new"] is not None:
+        lines.append("")
+        newk = sorted({(r["target"], r["name"], r["version"]) for r in res["new"]})
+        lines.append(L("🆕 Новое с прошлой проверки: ", "🆕 Нове з минулої перевірки: ") + (
+            "; ".join(f"{a}: {b} {c}" for a, b, c in newk[:15]) if newk else L("нет", "немає")))
+    # снаружи
+    host = re.sub(r"^https?://", "", t.get("url", "")).split("/")[0].split(":")[0]
+    if host:
+        try:
+            p = subprocess.run(["bash", os.path.join(VULNSCAN_DIR, "ext_scan.sh"), host, host],
+                               capture_output=True, text=True, timeout=300)
+            ext = [l.strip() for l in p.stdout.splitlines() if l.startswith("## Open") or "⚠" in l]
+            lines.append("")
+            lines.append(L("🌐 Снаружи (", "🌐 Ззовні (") + host + "):")
+            lines += ext or [L("замечаний нет", "зауважень немає")]
+            res["md"] += "\n\n" + p.stdout
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"🌐 ext_scan: {e}")
+    path = _tmp_path(f"security_{target}.md")
+    with open(path, "w") as f:
+        f.write(res["md"])
+    head = (L("🛡 Безопасность ", "🛡 Безпека ") + f"{label(target)}: "
+            + L(f"{res['pkgs']} пакетов, целей (хост/контейнеры): {len(res['targets'])}",
+                f"{res['pkgs']} пакетів, цілей (хост/контейнери): {len(res['targets'])}"))
+    return [("b", head), ("pre", "\n".join(lines).strip() or "ok"),
+            ("file", (path, f"security_{target}_{time.strftime('%Y%m%d-%H%M')}.md"))]
+
+
 ACTIONS = {
     "health": (do_health, {"ru": "диск и статус Odoo", "uk": "диск і статус Odoo"}),
     "log": (do_log, {"ru": "последние строки лога (/log prod 50, /log prod all)",
@@ -1025,6 +1143,8 @@ ACTIONS = {
     "users": (do_users, {"ru": "пользователи за 24 ч и действия за сегодня (/users prod all)",
                          "uk": "користувачі за 24 год і дії за сьогодні (/users prod all)"}),
     "analyze": (do_analyze, {"ru": "анализ состояния через Claude", "uk": "аналіз стану через Claude"}),
+    "security": (do_security, {"ru": "уязвимости: pip/ОС в контейнерах и на хосте, KEV, порты (~2–3 мин)",
+                               "uk": "вразливості: pip/ОС у контейнерах і на хості, KEV, порти (~2–3 хв)"}),
 }
 HELP_TITLE = {"ru": "список команд", "uk": "список команд"}
 BACKUP_TITLE = ({"ru": "запустить бэкап сейчас", "uk": "запустити бекап зараз"} if BACKUP_MODE == "systemd" else
@@ -2406,6 +2526,9 @@ HELP_BODY_RU = (
     "кто вносил изменения в документы; действия каждого за сегодня (топ-40, all — весь список)\n\n"
     "<b>/analyze</b> — разбор состояния через Claude (~30 с): health, ошибки с трейсбеками, задачи. "
     "Помнит прошлый анализ сервера и сравнивает: что исправилось, что осталось, что нового\n\n"
+    "<b>/security</b> — известные уязвимости (~2–3 мин): пакеты ОС и Python-библиотеки на хосте, в сервисах и в каждом docker-контейнере "
+    "(OSV.dev), что реально эксплуатируется (CISA KEV), EOL ОС/Python, конфиг Odoo (master-пароль, list_db), "
+    "открытые порты и Odoo снаружи; что нового с прошлой проверки. На сервере только чтение. Полный отчёт — файлом\n\n"
 )
 HELP_BODY_UK = (
     "<b>/health</b> — диск, RAM, load average 1/5/15 хв і завантаження CPU, сервіси Odoo, postgresql і nginx "
@@ -2422,6 +2545,9 @@ HELP_BODY_UK = (
     "хто вносив зміни в документи; дії кожного за сьогодні (топ-40, all — увесь список)\n\n"
     "<b>/analyze</b> — розбір стану через Claude (~30 с): health, помилки з трейсбеками, задачі. "
     "Пам'ятає минулий аналіз сервера і порівнює: що виправлено, що залишилось, що нового\n\n"
+    "<b>/security</b> — відомі вразливості (~2–3 хв): пакети ОС і Python-бібліотеки на хості, у сервісах і в кожному docker-контейнері "
+    "(OSV.dev), що реально експлуатується (CISA KEV), EOL ОС/Python, конфіг Odoo (master-пароль, list_db), "
+    "відкриті порти й Odoo ззовні; що нового з минулої перевірки. На сервері лише читання. Повний звіт — файлом\n\n"
 )
 HELP_BACKUP = {
     "prod2stage": (
